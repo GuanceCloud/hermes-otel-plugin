@@ -152,13 +152,10 @@ class WirePrivacyTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
             home = Path(directory)
-            with (
-                patch.dict(os.environ, {
-                    "HOME": directory, "HERMES_HOME": directory, "XDG_CONFIG_HOME": directory,
-                    "XDG_DATA_HOME": directory, "XDG_CACHE_HOME": directory, "NO_PROXY": "127.0.0.1",
-                }, clear=True),
-                patch("opentelemetry.exporter.otlp.proto.http.trace_exporter.random.uniform", return_value=0),
-            ):
+            with patch.dict(os.environ, {
+                "HOME": directory, "HERMES_HOME": directory, "XDG_CONFIG_HOME": directory,
+                "XDG_DATA_HOME": directory, "XDG_CACHE_HOME": directory, "NO_PROXY": "127.0.0.1",
+            }, clear=True):
                 server_thread = Thread(target=server.serve_forever, daemon=True)
                 server_thread.start()
                 try:
@@ -198,8 +195,12 @@ class WirePrivacyTests(unittest.TestCase):
         db_connection.close()
         saved = {path: path.read_bytes() for path in (config_file, index, db)}
 
+        # Restore the host stubs before OpenTelemetry lazily imports its transport.
         with patch.dict(sys.modules, {"hermes_cli": host, "hermes_cli.config": config_module}):
             plugin = HermesOtelPlugin()
+            plugin.current_config()
+
+        try:
             user_message = "USER_MARKER " + "X" * 4200 + " TAIL"
             plugin.on_pre_llm_call(
                 session_id=session, user_message=user_message, conversation_history=[],
@@ -272,6 +273,7 @@ class WirePrivacyTests(unittest.TestCase):
             self.assertEqual(args, previous_args)
             self.assertEqual(request_body, previous_request)
             plugin._runtime.force_flush()
+        finally:
             plugin._runtime.shutdown()
         self.assertEqual({path: path.read_bytes() for path in (config_file, index, db)}, saved)
         self.assertEqual(set(home.rglob("*")), {config_file, db, sessions, index})
