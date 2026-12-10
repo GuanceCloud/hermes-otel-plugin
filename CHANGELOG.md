@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.12
+
+- Add opt-in telemetry privacy controls for content capture, category filtering, and field-path or RE2 redaction rules.
+- Apply the policy before OpenTelemetry batching and suppress captured content when the privacy policy or Hermes YAML is invalid, while retaining structural telemetry.
+- Install `google-re2` into the Hermes Python runtime and preserve `captureContent` and `privacy` during upgrades.
+- See [release notes](docs/releases/v0.1.12.md).
+
 ## 0.1.11
 
 - Include `agent_runtime=hermes` in the shared OTLP Resource so all metrics carry the runtime identity.
