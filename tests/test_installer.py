@@ -88,6 +88,7 @@ class InstallerTests(unittest.TestCase):
         (pip / "__init__.py").write_text("")
         (pip / "__main__.py").write_text('''import json, os, pathlib, shutil, sys
 assert "PyYAML>=6.0,<7" in sys.argv, sys.argv
+assert "google-re2>=1.1,<2" in sys.argv, sys.argv
 pathlib.Path(os.environ["PIP_CALL"]).write_text(json.dumps({"python": sys.executable, "args": sys.argv}))
 shutil.copytree(os.environ["YAML_SOURCE"], pathlib.Path(__file__).parent.parent / "yaml")
 ''')
@@ -105,6 +106,28 @@ shutil.copytree(os.environ["YAML_SOURCE"], pathlib.Path(__file__).parent.parent 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.config.read_bytes(), before)
         self.assertFalse(self.host_calls.exists())
+
+    def test_upgrade_preserves_capture_mode_and_nested_policy(self) -> None:
+        self.provide_yaml()
+        config = yaml.safe_load(self.config.read_text())
+        section = config["hermes_otel_plugin"]
+        section["captureContent"] = "preview"
+        section["privacy"] = {
+            "defaults": {
+                "categories": {"toolResults": False},
+                "rules": [{"id": "phone-number", "enabled": True}],
+            },
+            "agents": {"hermes": {"rules": [{"id": "phone-number", "action": "drop"}]}},
+        }
+        self.config.write_text(yaml.safe_dump(config))
+        for endpoint in ("http://first.invalid", "http://upgrade.invalid"):
+            result = self.run_installer("--no-deps", "--type", "gtrace", "--endpoint", endpoint,
+                                        "--x-token", "test-token")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            installed = yaml.safe_load(self.config.read_text())["hermes_otel_plugin"]
+            self.assertEqual(installed["endpoint"], endpoint)
+            self.assertEqual(installed["captureContent"], "preview")
+            self.assertEqual(installed["privacy"], section["privacy"])
 
     def test_missing_runtime_yaml_leaves_configuration_unchanged(self) -> None:
         before = self.config.read_bytes()

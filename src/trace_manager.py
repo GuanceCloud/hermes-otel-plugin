@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -11,6 +12,12 @@ from .config import HermesOtelPluginConfig
 from .log_manager import LogManager
 from .metric_manager import MetricManager
 from .otel_runtime import OTelRuntime
+from .privacy import (
+    ARGUMENTS, ASSISTANT, ATTACHMENTS, DELEGATE_SUMMARY, INPUT_MESSAGES, MESSAGE_CATEGORIES, OMIT,
+    OUTPUT_MESSAGES, PROVIDER_TOOL_PARTS, RESULTS, SYSTEM, SYSTEM_INSTRUCTIONS, TOOL_ARGUMENTS, TOOL_RESULT,
+    UNCHANGED, USER,
+    PrivacyPolicy, is_attachment,
+)
 from .state_store import (
     ActiveSpanState,
     PendingLlmState,
@@ -22,7 +29,7 @@ from .state_store import (
 )
 
 
-def _clip(value: Any, limit: int = 240) -> str | None:
+def _clip(value: Any, limit: int | None = 240) -> str | None:
     if value is None:
         return None
     text = str(value).strip()
@@ -35,7 +42,7 @@ def _attrs(**kwargs: Any) -> dict[str, Any]:
     return {key: value for key, value in kwargs.items() if value is not None}
 
 
-def _json_preview(value: Any, limit: int = 240) -> str | None:
+def _json_preview(value: Any, limit: int | None = 240) -> str | None:
     try:
         text = json.dumps(value, ensure_ascii=True, sort_keys=True)
     except Exception:
@@ -159,166 +166,192 @@ def _coerce_message_list(*values: Any) -> list[Any]:
     return []
 
 
-def _content_part_from_text(text: Any) -> dict[str, Any] | None:
-    content = _clip(text, limit=12000)
-    if content is None:
-        return None
-    return {"type": "text", "content": content}
-
-
-def _normalise_content_parts(content: Any) -> list[dict[str, Any]]:
-    if isinstance(content, str):
-        part = _content_part_from_text(content)
-        return [part] if part is not None else []
-    if isinstance(content, list):
-        parts: list[dict[str, Any]] = []
-        for item in content:
-            if isinstance(item, str):
-                part = _content_part_from_text(item)
-                if part is not None:
-                    parts.append(part)
-                continue
-            if not isinstance(item, dict):
-                continue
-            part_type = str(item.get("type") or "").strip()
-            if part_type in {"text", "input_text", "output_text"}:
-                part = _content_part_from_text(item.get("text") or item.get("content"))
-                if part is not None:
-                    parts.append(part)
-            elif part_type in {"image", "image_url", "input_image"}:
-                image_url = item.get("image_url") or item.get("url")
-                if isinstance(image_url, dict):
-                    image_url = image_url.get("url")
-                parts.append(_attrs(type="image", image_url=_clip(image_url, limit=12000)))
-            else:
-                parts.append(_attrs(type=part_type or "content", content=_clip(item, limit=12000)))
-        return parts
-    if isinstance(content, dict):
-        if content.get("_multimodal"):
-            return _normalise_content_parts(content.get("content") or content.get("text_summary"))
-        part = _content_part_from_text(content.get("text") or content.get("content"))
-        return [part] if part is not None else []
-    part = _content_part_from_text(content)
-    return [part] if part is not None else []
-
-
 def _tool_call_name_and_args(tool_call: Any) -> tuple[str | None, Any]:
     if not isinstance(tool_call, dict):
         return None, None
     function = tool_call.get("function")
     if isinstance(function, dict):
         return function.get("name") or tool_call.get("name"), function.get("arguments")
-    return tool_call.get("name"), tool_call.get("arguments") or tool_call.get("args")
+    return tool_call.get("name"), tool_call.get("arguments", tool_call.get("args"))
 
 
 def _decode_jsonish(value: Any) -> Any:
-    if not isinstance(value, str):
-        return value
-    stripped = value.strip()
-    if not stripped:
-        return value
-    if stripped[0] not in "{[":
+    if not isinstance(value, str) or not value.lstrip().startswith(("{", "[")):
         return value
     try:
-        return json.loads(stripped)
-    except Exception:
+        return json.loads(value)
+    except (ValueError, RecursionError):
         return value
 
 
-def _normalise_input_message(message: Any) -> dict[str, Any] | None:
-    if not isinstance(message, dict):
+def _content_parts(content: Any, policy: PrivacyPolicy) -> list[Any]:
+    if isinstance(content, list):
+        return content
+    if isinstance(content, dict):
+        if content.get("_multimodal"):
+            inner = content.get("content")
+            if not inner and policy.allows(ATTACHMENTS):
+                inner = content.get("text_summary")
+            return _content_parts(inner, policy)
+        if content.get("type"):
+            return [content]
+        return [content.get("text") or content.get("content")]
+    return [content] if content is not None else []
+
+
+def _provider_tool_part(item: dict[str, Any], kind: str, policy: PrivacyPolicy, path: str) -> dict[str, Any] | None:
+    category, canonical, payload_keys = PROVIDER_TOOL_PARTS[kind]
+    if not policy.allows(category):
         return None
-    role = _clip(message.get("role"), limit=64) or "user"
-    parts = _normalise_content_parts(message.get("content"))
-    if role == "tool":
-        result = _decode_jsonish(message.get("content"))
-        parts = [
-            _attrs(
-                type="tool_call_response",
-                id=_clip(message.get("tool_call_id"), limit=256),
-                name=_clip(message.get("name"), limit=256),
-                result=result,
-            )
-        ]
-    for tool_call in message.get("tool_calls") or []:
-        if not isinstance(tool_call, dict):
+    block = {"type": kind}
+    for key, value in item.items():
+        if key == "type":
             continue
-        name, arguments = _tool_call_name_and_args(tool_call)
-        parts.append(
-            _attrs(
-                type="tool_call",
-                id=_clip(tool_call.get("id"), limit=256),
-                name=_clip(name, limit=256),
-                arguments=_decode_jsonish(arguments),
-            )
-        )
-    if not parts:
-        return None
-    return {"role": role, "parts": parts}
+        if key in payload_keys:
+            payload_name = "result" if category == RESULTS else "arguments"
+            processed = policy.apply(value, category, canonical, f"{path}.content", f"{path}.{payload_name}")
+        else:
+            processed = policy.apply(value, category, f"{canonical}.{key}", f"{path}.content.{key}")
+        if processed is not None or value is None:
+            block[key] = processed
+    return _attrs(type=kind, content=_clip(block, policy.limit(12000)))
 
 
-def _normalise_output_message(message: Any, finish_reason: Any = None) -> dict[str, Any] | None:
-    if not isinstance(message, dict):
+def _normalise_part(item: Any, policy: PrivacyPolicy, category: str, path: str) -> Any:
+    part_type = ""
+    if isinstance(item, dict) and isinstance(item.get("type"), str):
+        part_type = item["type"].strip()
+    attachment = is_attachment(item)
+    if attachment and not policy.allows(ATTACHMENTS):
         return None
-    role = _clip(message.get("role"), limit=64) or "assistant"
-    parts = _normalise_content_parts(message.get("content"))
-    for tool_call in message.get("tool_calls") or []:
-        if not isinstance(tool_call, dict):
+
+    if part_type in PROVIDER_TOOL_PARTS:
+        part = _provider_tool_part(item, part_type, policy, path)
+    elif not policy.allows(category):
+        return None
+    elif part_type in {"image", "image_url", "input_image"}:
+        image_url = item.get("image_url") or item.get("url")
+        if isinstance(image_url, dict):
+            image_url = image_url.get("url")
+        effective_category = ATTACHMENTS if attachment else category
+        value = policy.apply(image_url, effective_category, f"{path}.image_url", f"{path}.content")
+        part = _attrs(type="image", image_url=_clip(value, policy.limit(12000)))
+        if image_url is not None and value is None:
+            return None
+    else:
+        effective_category = ATTACHMENTS if attachment else category
+        if isinstance(item, dict) and part_type in {"text", "input_text", "output_text"}:
+            item = item.get("text") or item.get("content")
+            part_type = ""
+        filtered = policy.apply(item, effective_category, f"{path}.content")
+        content = _clip(filtered, policy.limit(12000))
+        if content is None:
+            return None
+        safe_type = policy.apply(part_type, effective_category, f"{path}.type") if part_type else None
+        part = {"type": safe_type or ("content" if isinstance(item, dict) else "text"), "content": content}
+
+    return _whole_content(policy, part, path)
+
+
+def _whole_content(policy: PrivacyPolicy, value: Any, path: str) -> Any:
+    if not value:
+        return None
+    whole = policy.whole_field(path)
+    if whole is OMIT:
+        return None
+    return value if whole is UNCHANGED else whole
+
+
+def _messages_attr(
+    messages: list[Any], policy: PrivacyPolicy, *, output: bool = False, finish_reason: Any = None,
+) -> str | None:
+    if policy.mode == "none":
+        return None
+    root = OUTPUT_MESSAGES if output else INPUT_MESSAGES
+    normalised = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
             continue
-        name, arguments = _tool_call_name_and_args(tool_call)
-        parts.append(
-            _attrs(
-                type="tool_call",
-                id=_clip(tool_call.get("id"), limit=256),
-                name=_clip(name, limit=256),
-                arguments=_decode_jsonish(arguments),
-            )
-        )
-    if not parts:
-        return None
-    return _attrs(role=role, parts=parts, finish_reason=_clip(message.get("finish_reason") or finish_reason, limit=128))
-
-
-def _gen_ai_input_messages_attr(messages: list[Any]) -> str | None:
-    normalised = [item for item in (_normalise_input_message(message) for message in messages) if item is not None]
-    return _json_attr(normalised) if normalised else None
-
-
-def _gen_ai_output_messages_attr(messages: list[Any], finish_reason: Any = None) -> str | None:
-    normalised = [
-        item
-        for item in (_normalise_output_message(message, finish_reason=finish_reason) for message in messages)
-        if item is not None
-    ]
-    return _json_attr(normalised) if normalised else None
-
-
-def _gen_ai_system_instructions_attr(body: dict[str, Any]) -> str | None:
-    instructions = body.get("instructions") or body.get("system")
-    if instructions is None:
-        return None
-    if isinstance(instructions, list):
+        role = _clip(message.get("role"), limit=64) or ("assistant" if output else "user")
+        category = MESSAGE_CATEGORIES.get(role.lower(), ASSISTANT if output else USER)
+        path = f"{root}.{index}"
+        if role.lower() not in MESSAGE_CATEGORIES:
+            role = _clip(policy.apply(role, category, f"{path}.role"), 64) or ("assistant" if output else "user")
         parts = []
-        for item in instructions:
-            if isinstance(item, dict):
-                parts.extend(_normalise_content_parts(item.get("content") or item.get("text")))
-            else:
-                part = _content_part_from_text(item)
+        if category == RESULTS:
+            result = policy.apply(
+                _decode_jsonish(message.get("content")), RESULTS, TOOL_RESULT, f"{path}.parts.0.result",
+                f"{path}.parts.0.content",
+            )
+            if result is not None:
+                part = _whole_content(policy, _attrs(
+                    type="tool_call_response",
+                    id=_clip(message.get("tool_call_id"), limit=256),
+                    name=_clip(message.get("name"), limit=256),
+                    result=result,
+                ), f"{path}.parts.0")
                 if part is not None:
                     parts.append(part)
-    else:
-        parts = _normalise_content_parts(instructions)
-    return _json_attr(parts) if parts else None
+            next_part_index = 1
+        else:
+            raw_parts = _content_parts(message.get("content"), policy)
+            for part_index, item in enumerate(raw_parts):
+                part = _normalise_part(item, policy, category, f"{path}.parts.{part_index}")
+                if part is not None:
+                    parts.append(part)
+            next_part_index = len(raw_parts)
+
+        tool_calls = message.get("tool_calls")
+        if isinstance(tool_calls, list) and policy.allows(ARGUMENTS):
+            for part_index, tool_call in enumerate(tool_calls, next_part_index):
+                if not isinstance(tool_call, dict):
+                    continue
+                part_path = f"{path}.parts.{part_index}"
+                name, arguments = _tool_call_name_and_args(tool_call)
+                args = policy.apply(
+                    _decode_jsonish(arguments), ARGUMENTS, TOOL_ARGUMENTS, f"{part_path}.arguments",
+                )
+                part = _whole_content(policy, _attrs(
+                    type="tool_call",
+                    id=_clip(tool_call.get("id"), limit=256),
+                    name=_clip(name, limit=256),
+                    arguments=args,
+                ), part_path)
+                if part is not None:
+                    parts.append(part)
+        processed_parts = _whole_content(policy, parts, f"{path}.parts")
+        if processed_parts is not None:
+            normalized = _attrs(role=role, parts=processed_parts, finish_reason=(
+                _clip(message.get("finish_reason") or finish_reason, limit=128) if output else None
+            ))
+            message_value = _whole_content(policy, normalized, path)
+            if message_value is not None:
+                normalised.append(message_value)
+    return _json_attr(_whole_content(policy, normalised, root), policy.limit(65536))
 
 
-def _gen_ai_tool_definitions_attr(body: dict[str, Any]) -> str | None:
+def _gen_ai_system_instructions_attr(body: dict[str, Any], policy: PrivacyPolicy) -> str | None:
+    if not policy.allows(SYSTEM):
+        return None
+    instructions = body.get("instructions") or body.get("system")
+    parts = []
+    for index, item in enumerate(_content_parts(instructions, policy)):
+        if isinstance(item, dict) and not is_attachment(item):
+            item = item.get("content") or item.get("text")
+        part = _normalise_part(item, policy, SYSTEM, f"{SYSTEM_INSTRUCTIONS}.{index}")
+        if part is not None:
+            parts.append(part)
+    return _json_attr(_whole_content(policy, parts, SYSTEM_INSTRUCTIONS), policy.limit(65536))
+
+
+def _gen_ai_tool_definitions_attr(body: dict[str, Any], policy: PrivacyPolicy) -> str | None:
     tools = body.get("tools")
     if not isinstance(tools, list) or not tools:
         return None
-    return _json_attr(tools)
+    return _json_attr(policy.apply(tools, ARGUMENTS, "gen_ai.tool.definitions"), policy.limit(65536))
 
 
-def _gen_ai_request_attrs(body: dict[str, Any]) -> dict[str, Any]:
+def _gen_ai_request_attrs(body: dict[str, Any], policy: PrivacyPolicy) -> dict[str, Any]:
     response_format = body.get("response_format")
     output_type = None
     if isinstance(response_format, dict):
@@ -328,6 +361,13 @@ def _gen_ai_request_attrs(body: dict[str, Any]) -> dict[str, Any]:
     max_tokens = body.get("max_tokens")
     if max_tokens is None:
         max_tokens = body.get("max_completion_tokens")
+    stop_sequences = body.get("stop")
+    if isinstance(stop_sequences, list):
+        stop_sequences = policy.apply(stop_sequences, SYSTEM, "gen_ai.request.stop_sequences")
+        if isinstance(stop_sequences, list):
+            stop_sequences = [value[:policy.limit(65536)] for value in stop_sequences if isinstance(value, str)]
+    else:
+        stop_sequences = None
     return _attrs(
         **{
             "gen_ai.request.choice.count": _as_optional_int(body.get("n") or body.get("candidate_count")),
@@ -338,11 +378,11 @@ def _gen_ai_request_attrs(body: dict[str, Any]) -> dict[str, Any]:
             "gen_ai.request.temperature": body.get("temperature") if isinstance(body.get("temperature"), (int, float)) else None,
             "gen_ai.request.top_k": body.get("top_k") if isinstance(body.get("top_k"), (int, float)) else None,
             "gen_ai.request.top_p": body.get("top_p") if isinstance(body.get("top_p"), (int, float)) else None,
-            "gen_ai.request.stop_sequences": body.get("stop") if isinstance(body.get("stop"), list) else None,
+            "gen_ai.request.stop_sequences": stop_sequences,
             "gen_ai.request.stream": body.get("stream") if isinstance(body.get("stream"), bool) else None,
             "gen_ai.output.type": _clip(output_type, limit=64),
-            "gen_ai.tool.definitions": _gen_ai_tool_definitions_attr(body),
-            "gen_ai.system_instructions": _gen_ai_system_instructions_attr(body),
+            "gen_ai.tool.definitions": _gen_ai_tool_definitions_attr(body, policy),
+            "gen_ai.system_instructions": _gen_ai_system_instructions_attr(body, policy),
         }
     )
 
@@ -412,8 +452,9 @@ def _normalize_skill_metric_outcome(reason: str) -> str:
     return "completed"
 
 
-def _normalized_tool_args_preview(args: dict[str, Any]) -> str:
-    return _json_preview(args, limit=4096) or ""
+def _tool_args_fingerprint(args: dict[str, Any]) -> str:
+    serialized = _json_preview(args, limit=4096) or ""
+    return hashlib.sha256(serialized.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
 def _extract_tool_result_status(parsed: Any) -> str | None:
@@ -435,7 +476,7 @@ def _extract_tool_command(tool_name: str, args: dict[str, Any]) -> str | None:
     if normalized_tool_name == "terminal":
         command = args.get("cmd") or args.get("command")
         if isinstance(command, str):
-            return _clip(command, limit=4096)
+            return command
     return None
 
 
@@ -444,30 +485,18 @@ def _extract_tool_target(tool_name: str, args: dict[str, Any]) -> str | None:
     if normalized_tool_name in {"read_file", "write_file", "edit_file"}:
         path = args.get("path")
         if isinstance(path, str):
-            return _clip(path, limit=1024)
+            return path
     if normalized_tool_name == "search_files":
         path = args.get("path")
         if isinstance(path, str):
-            return _clip(path, limit=1024)
+            return path
         pattern = args.get("pattern")
         if isinstance(pattern, str):
-            return _clip(pattern, limit=1024)
+            return pattern
     if normalized_tool_name == "skill_view":
         skill_name = args.get("name")
         if isinstance(skill_name, str):
-            return _clip(skill_name, limit=256)
-    return None
-
-
-def _extract_tool_skill_name(tool_name: str, args: dict[str, Any], parsed: Any) -> str | None:
-    if str(tool_name).strip().lower() != "skill_view":
-        return None
-    parsed_name = _extract_skill_name_from_payload(args, parsed)
-    if isinstance(parsed_name, str) and parsed_name.strip():
-        return parsed_name.strip()
-    arg_name = args.get("name")
-    if isinstance(arg_name, str) and arg_name.strip():
-        return arg_name.strip()
+            return skill_name
     return None
 
 
@@ -817,6 +846,7 @@ def _as_optional_int(value: Any) -> int | None:
 
 def _api_error_attrs(
     error: Any,
+    policy: PrivacyPolicy,
     *,
     status_code: Any = None,
     retry_count: Any = None,
@@ -833,12 +863,16 @@ def _api_error_attrs(
         error_message = error.get("message")
         error_code = error.get("code")
     elif error is not None:
-        error_message = error
-    standard_error_type = _clip(error_code) or _clip(error_type) or _clip(reason)
+        error_message = str(error) if isinstance(error, BaseException) else error
+    error_type = policy.apply(error_type, RESULTS, "error_type")
+    error_message = policy.apply(error_message, RESULTS, "error_message")
+    error_code = policy.apply(error_code, RESULTS, "error_code")
+    reason = policy.apply(reason, RESULTS, "error_reason")
+    standard_error_type = policy.derived(error_code or error_type or reason, RESULTS, "error.type")
     return {
         "status": "error",
         "error_type": _clip(error_type),
-        "error_message": _clip(error_message, limit=1200),
+        "error_message": _clip(error_message, policy.limit(1200)),
         "error_code": _clip(error_code),
         "error.type": standard_error_type,
         "error_reason": _clip(reason),
@@ -952,11 +986,14 @@ class TraceManager:
         self._metrics = metrics
         self._logs = logs
         self._config = config
+        self._privacy = config.privacy_policy
         self._logger = logger or logging.getLogger(__name__)
         self._store = TurnStore()
         self._lineage = lineage or SessionLineageResolver()
         self._session_metadata = session_metadata or SessionMetadataResolver()
-        self._session_prompt = session_prompt or SessionPromptResolver()
+        self._session_prompt = session_prompt or SessionPromptResolver(
+            include_hash=self._privacy.allows(SYSTEM) and not self._privacy.rules,
+        )
 
     def is_child_session(self, session_id: str | None) -> bool:
         return self._lineage.is_child_session(session_id)
@@ -971,10 +1008,35 @@ class TraceManager:
     def _mark_turn_activity(self, turn: TurnState) -> None:
         turn.last_activity_monotonic_ns = _mono_ns()
 
+    def _message_preview(
+        self, value: Any, category: str, root: str, field: str, limit: int, *aliases: str,
+    ) -> str | None:
+        if value is None or not self._privacy.allows(category):
+            return None
+        # The turn hook has no provider-message index. An indexed selector
+        # on another message or part makes this flattened copy ambiguous.
+        if self._privacy.has_other_message_positions(root):
+            return None
+        for suffix in ("", ".0", ".0.parts", ".0.parts.0"):
+            whole = self._privacy.whole_field(root + suffix)
+            if whole is OMIT:
+                return None
+            if whole is not UNCHANGED:
+                return _clip(whole, self._privacy.limit(limit))
+        value = self._privacy.apply(value, category, f"{root}.0.parts.0.content", field, *aliases)
+        return _clip(value, self._privacy.limit(limit))
+
+    def _tool_preview(self, value: Any, category: str, field: str, limit: int = 240) -> str | None:
+        if value is None:
+            return None
+        rendered = _json_preview(value, limit=None)
+        return _clip(self._privacy.derived(rendered, category, field), self._privacy.limit(limit))
+
     def _derive_llm_tool_context_preview(self, turn: TurnState) -> str | None:
         if not turn.tool_context_since_last_llm:
             return None
-        return _clip(" | ".join(turn.tool_context_since_last_llm), limit=1200)
+        joined = " | ".join(turn.tool_context_since_last_llm)
+        return _clip(self._privacy.derived(joined, RESULTS, "tool_context_preview"), self._privacy.limit(1200))
 
     def _finalize_pending_llm(self, turn: TurnState, assistant_response: str | None = None) -> None:
         pending = turn.pending_llm
@@ -985,10 +1047,15 @@ class TraceManager:
         output_preview = None
         if pending.tool_names:
             output_kind = "tool_call"
-            output_preview = _tool_call_preview(pending.tool_names)
+            output_preview = _clip(
+                self._privacy.apply(_tool_call_preview(pending.tool_names), ASSISTANT, "output_preview"),
+                self._privacy.limit(1200),
+            )
         elif assistant_response is not None:
             output_kind = output_kind or "text"
-            output_preview = _clip(assistant_response, limit=1200)
+            output_preview = self._message_preview(
+                assistant_response, ASSISTANT, OUTPUT_MESSAGES, "output_preview", 1200,
+            )
         if output_kind is not None:
             attrs["output_kind"] = output_kind
         if output_preview is not None:
@@ -1021,8 +1088,8 @@ class TraceManager:
             "request_model": turn.model,
             **_gen_ai_common_attrs(turn.session_id),
             "gen_ai.request.model": turn.model,
-            "input_length": len(turn.user_message or ""),
-            "input_preview": _clip(turn.user_message),
+            "input_length": turn.user_message_length,
+            "input_preview": _clip(turn.user_message_preview),
             "conversation_length": turn.conversation_length,
             "is_first_turn": bool(turn.is_first_turn),
             "request_type": turn.request_type,
@@ -1047,7 +1114,8 @@ class TraceManager:
             session_id=session_id,
             platform=platform,
             model=model,
-            user_message=user_message,
+            user_message_length=len(user_message or ""),
+            user_message_preview=self._message_preview(user_message, USER, INPUT_MESSAGES, "input_preview", 1200),
             conversation_length=len(conversation_history),
             is_first_turn=is_first_turn,
             root_span=None,
@@ -1216,7 +1284,9 @@ class TraceManager:
         self._finalize_pending_llm(turn)
         key = str(api_call_count)
         started_at_ns = _wall_ns()
-        active_skill_names = sorted(turn.active_skills)
+        active_skill_names = sorted(
+            active.attrs["skill_name"] for active in turn.active_skills.values() if active.attrs.get("skill_name")
+        )
         request_span = self._runtime.start_span(
             "llm",
             parent_span=turn.agent_span,
@@ -1242,7 +1312,7 @@ class TraceManager:
             "max_tokens": max_tokens,
             "request_message_count": message_count,
             "request_tool_count": tool_count,
-            "skill_count": len(active_skill_names) or None,
+            "skill_count": len(turn.active_skills) or None,
             "skills": ",".join(active_skill_names) if active_skill_names else None,
         }
         if request_messages is not None:
@@ -1266,16 +1336,17 @@ class TraceManager:
             messages,
         )
         if input_messages:
-            attrs["gen_ai.input.messages"] = _gen_ai_input_messages_attr(input_messages)
+            attrs["gen_ai.input.messages"] = _messages_attr(input_messages, self._privacy)
         if request_body:
-            attrs.update(_gen_ai_request_attrs(request_body))
+            attrs.update(_gen_ai_request_attrs(request_body, self._privacy))
         prompt_diagnostics = self._session_prompt.get_prompt_diagnostics(session_id)
         if prompt_diagnostics is not None:
             attrs["system_prompt_chars"] = prompt_diagnostics.system_prompt_chars
             attrs["system_prompt_bytes"] = prompt_diagnostics.system_prompt_bytes
-            attrs["system_prompt_hash"] = prompt_diagnostics.system_prompt_hash
+            if self._privacy.allows(SYSTEM) and not self._privacy.rules:
+                attrs["system_prompt_hash"] = prompt_diagnostics.system_prompt_hash
         if api_call_count == 1:
-            attrs["input_preview"] = _clip(turn.user_message, limit=1200)
+            attrs["input_preview"] = turn.user_message_preview
         tool_context_preview = self._derive_llm_tool_context_preview(turn)
         if tool_context_preview is not None:
             attrs["tool_context_preview"] = tool_context_preview
@@ -1348,9 +1419,8 @@ class TraceManager:
             "assistant_tool_call_count": assistant_tool_call_count,
             "gen_ai.response.id": _clip(response_payload.get("id"), limit=256),
             "gen_ai.response.finish_reasons": [str(finish_reason)] if finish_reason else None,
-            "gen_ai.output.messages": _gen_ai_output_messages_attr(
-                output_message_candidates,
-                finish_reason=finish_reason,
+            "gen_ai.output.messages": _messages_attr(
+                output_message_candidates, self._privacy, output=True, finish_reason=finish_reason,
             ),
             **_usage_attrs(usage_summary),
         }
@@ -1428,6 +1498,7 @@ class TraceManager:
         turn.request_model = model
         error_attrs = _api_error_attrs(
             error,
+            self._privacy,
             status_code=status_code,
             retry_count=retry_count,
             max_retries=max_retries,
@@ -1443,9 +1514,9 @@ class TraceManager:
             messages,
         )
         if input_messages:
-            error_attrs["gen_ai.input.messages"] = _gen_ai_input_messages_attr(input_messages)
+            error_attrs["gen_ai.input.messages"] = _messages_attr(input_messages, self._privacy)
         if request_body:
-            error_attrs.update(_gen_ai_request_attrs(request_body))
+            error_attrs.update(_gen_ai_request_attrs(request_body, self._privacy))
         terminal_error = _is_terminal_api_error(
             retryable=retryable,
             retry_count=retry_count,
@@ -1527,12 +1598,12 @@ class TraceManager:
         self._mark_turn_activity(turn)
         if turn.pending_llm is not None:
             turn.pending_llm.tool_names.append(tool_name)
-        args_preview = _normalized_tool_args_preview(args)
+        arguments_fingerprint = _tool_args_fingerprint(args)
         if tool_call_id:
             for key, item in list(turn.active_tools.items()):
                 if (
                     item.attrs.get("tool_name") == tool_name
-                    and item.attrs.get("tool_args_preview") == args_preview
+                    and item.arguments_fingerprint == arguments_fingerprint
                     and not item.attrs.get("tool_call_id")
                 ):
                     item.key = tool_call_id
@@ -1553,9 +1624,11 @@ class TraceManager:
             for item in turn.active_tools.values():
                 if (
                     item.attrs.get("tool_name") == tool_name
-                    and item.attrs.get("tool_args_preview") == args_preview
+                    and item.arguments_fingerprint == arguments_fingerprint
                 ):
                     return
+        captured_args = self._privacy.apply(args, ARGUMENTS, TOOL_ARGUMENTS)
+        safe_args = captured_args if isinstance(captured_args, dict) else {}
         key = self._store.allocate_tool_key(resolved_session_id, tool_call_id)
         if key is None:
             return
@@ -1576,13 +1649,19 @@ class TraceManager:
             **_gen_ai_tool_attrs(resolved_session_id, tool_name),
             "tool_call_id": tool_call_id,
             "gen_ai.tool.call.id": _clip(tool_call_id, limit=256),
-            "gen_ai.tool.call.arguments": _json_attr(args),
+            TOOL_ARGUMENTS: _json_attr(captured_args, self._privacy.limit(65536)),
             "tool_phase": "call",
-            "tool_arg_keys": ",".join(sorted(args.keys())),
-            "tool_args_preview": args_preview,
-            "tool_target": _extract_tool_target(tool_name, args),
-            "tool_command": _extract_tool_command(tool_name, args),
-            **_skill_trace_attrs(tool_name, args, None, tool_call_id, None),
+            "tool_arg_keys": self._privacy.derived(",".join(sorted(safe_args)) if isinstance(captured_args, dict) else None, ARGUMENTS, "tool_arg_keys"),
+            "tool_args_preview": self._tool_preview(captured_args, ARGUMENTS, "tool_args_preview", 4096),
+            "tool_target": _clip(
+                self._privacy.derived(_extract_tool_target(tool_name, safe_args), ARGUMENTS, "tool_target"),
+                self._privacy.limit(256 if tool_name == "skill_view" else 1024),
+            ),
+            "tool_command": _clip(
+                self._privacy.derived(_extract_tool_command(tool_name, safe_args), ARGUMENTS, "tool_command"),
+                self._privacy.limit(4096),
+            ),
+            **self._skill_content_attrs(tool_name, safe_args, None, tool_call_id, None),
         }
         self._runtime.set_span_attributes(span, attrs)
         turn.active_tools[key] = ActiveSpanState(
@@ -1591,12 +1670,12 @@ class TraceManager:
             started_at_ns=started_at_ns,
             started_monotonic_ns=_mono_ns(),
             attrs=attrs,
+            arguments_fingerprint=arguments_fingerprint,
         )
         if tool_name == "delegate_task":
             turn.last_delegate_tool_span = span
-            delegate_profile = args.get("profile")
-            if isinstance(delegate_profile, str) and delegate_profile.strip():
-                turn.last_delegate_profile = delegate_profile.strip()
+            delegate_profile = self._privacy.derived(safe_args.get("profile"), ARGUMENTS, "subagent_role")
+            turn.last_delegate_profile = _clip(delegate_profile, 256)
 
     def finish_tool_call(
         self,
@@ -1635,38 +1714,39 @@ class TraceManager:
         if active is None:
             return
         duration_ms = max(0.0, (_mono_ns() - active.started_monotonic_ns) / 1_000_000.0)
-        parsed: Any = None
-        try:
-            parsed = json.loads(result)
-        except Exception:
-            parsed = result
+        parsed: Any = result
+        if isinstance(result, str):
+            try:
+                parsed = json.loads(result)
+            except (ValueError, RecursionError):
+                pass
         status = _resolve_tool_status(tool_name, parsed)
-        result_status = _extract_tool_result_status(parsed)
-        skill_name = _extract_tool_skill_name(tool_name, args, parsed)
-        self._emit_skill_span(
-            turn=turn,
-            tool_name=tool_name,
-            parsed=parsed,
-            status=status,
-            loaded_at_ns=_wall_ns(),
-            source_span=active.span,
-            source_attrs=active.attrs,
+        captured_args = self._privacy.apply(args, ARGUMENTS, TOOL_ARGUMENTS)
+        captured_result = self._privacy.apply(parsed, RESULTS, TOOL_RESULT)
+        safe_args = captured_args if isinstance(captured_args, dict) else {}
+        result_status = self._privacy.derived(_extract_tool_result_status(captured_result), RESULTS, "tool_result_status")
+        skill_attrs = self._skill_content_attrs(
+            tool_name, safe_args, captured_result,
+            str(active.attrs.get("tool_call_id") or tool_call_id or "").strip() or None, status,
         )
+        if tool_name == "skill_view" and status == "completed" and isinstance(parsed, dict):
+            skill_identity = _extract_skill_name_from_payload(args, parsed)
+        else:
+            skill_identity = None
+        if skill_identity:
+            self._emit_skill_span(
+                turn, skill_identity, skill_attrs, captured_result, _wall_ns(), active.span,
+            )
+        result_preview = self._tool_preview(captured_result, RESULTS, "tool_result_preview")
         self._runtime.set_span_attributes(
             active.span,
             {
                 "tool_phase": "result",
                 "tool_status": status,
                 "tool_result_status": result_status,
-                "tool_result_preview": _json_preview(parsed),
-                "gen_ai.tool.call.result": _json_attr(parsed),
-                **_skill_trace_attrs(
-                    tool_name,
-                    args,
-                    parsed,
-                    str(active.attrs.get("tool_call_id") or tool_call_id or "").strip() or None,
-                    status,
-                ),
+                "tool_result_preview": result_preview,
+                TOOL_RESULT: _json_attr(captured_result, self._privacy.limit(65536)),
+                **skill_attrs,
                 "error.type": status if status == "error" else None,
             },
         )
@@ -1682,7 +1762,6 @@ class TraceManager:
             duration_ms=duration_ms,
             status=status,
             result_status=result_status,
-            skill_name=skill_name,
             model_name=turn.response_model or turn.request_model or turn.model,
         )
         self._logs.emit_tool(
@@ -1693,46 +1772,58 @@ class TraceManager:
                 "tool_name": tool_name,
                 "tool_status": status,
                 "tool_result_status": result_status,
-                "tool_args_preview": _json_preview(args),
-                "tool_result_preview": _json_preview(parsed),
+                "tool_args_preview": self._tool_preview(captured_args, ARGUMENTS, "tool_args_preview"),
+                "tool_result_preview": result_preview,
             },
         )
-        tool_context = _clip(
-            f"{tool_name}: {(_json_preview(parsed, limit=180) or status)}",
-            limit=320,
-        )
-        if tool_context:
-            turn.tool_context_since_last_llm.append(tool_context)
+        if result_preview is not None:
+            turn.tool_context_since_last_llm.append(f"{tool_name}: {result_preview[:180]}")
             if len(turn.tool_context_since_last_llm) > 6:
                 turn.tool_context_since_last_llm = turn.tool_context_since_last_llm[-6:]
 
+    def _skill_content_attrs(
+        self, tool_name: str, args: dict[str, Any], result: Any,
+        tool_call_id: str | None, status: str | None,
+    ) -> dict[str, Any]:
+        attrs = _skill_trace_attrs(tool_name, args, result, tool_call_id, status)
+        result_name = _extract_skill_name_from_payload({}, result)
+        name_category = RESULTS if result_name else ARGUMENTS
+        for names, category in (
+            (("skill_name", "skill.name", "gen_ai.skill.name"), name_category),
+            (("skill_description", "skill.description", "gen_ai.skill.description"), RESULTS),
+            (("skill.path", "gen_ai.skill.path"), RESULTS),
+            (("gen_ai.skill.version",), RESULTS),
+        ):
+            value = attrs.get(names[0])
+            for name in names:
+                changed = self._privacy.derived(value, category, name)
+                if changed != value:
+                    value = changed
+                    break
+            for name in names:
+                if name in attrs:
+                    attrs[name] = value
+        return attrs
+
     def _emit_skill_span(
-        self,
-        turn: TurnState,
-        tool_name: str,
-        parsed: Any,
-        status: str,
-        loaded_at_ns: int,
-        source_span: Any,
-        source_attrs: dict[str, Any],
+        self, turn: TurnState, identity: str, skill_attrs: dict[str, Any], result: Any,
+        loaded_at_ns: int, source_span: Any,
     ) -> None:
-        if tool_name != "skill_view" or status != "completed" or not isinstance(parsed, dict):
-            return
-        skill_attrs = _skill_trace_attrs(tool_name, {}, parsed, source_attrs.get("tool_call_id"), status)
-        skill_name = str(skill_attrs.get("skill_name") or "").strip()
-        if not skill_name:
-            return
-        previous = turn.active_skills.pop(skill_name, None)
+        skill_name = skill_attrs.get("skill_name")
+        skill_key = hashlib.sha256(identity.encode("utf-8", errors="surrogatepass")).hexdigest()
+        parsed = result if isinstance(result, dict) else {}
+        previous = turn.active_skills.pop(skill_key, None)
         if previous is not None:
             self._runtime.end_span(previous.span, end_time_ns=loaded_at_ns, status_code="OK", description="reloaded")
             self._metrics.record_skill_operation(
                 session_id=turn.session_id,
-                skill_name=str(previous.attrs.get("skill_name") or skill_name),
+                skill_name=previous.attrs.get("skill_name"),
                 duration_ms=max(0.0, (_mono_ns() - previous.started_monotonic_ns) / 1_000_000.0),
                 status="completed",
             )
+        span_name = f"skill:{skill_name or 'unknown'}"
         span = self._runtime.start_span(
-            f"skill:{skill_name}",
+            span_name,
             parent_span=source_span,
             start_time_ns=loaded_at_ns,
         )
@@ -1744,26 +1835,24 @@ class TraceManager:
             {
                 "agent_runtime": AGENT_RUNTIME,
                 "agent_version": AGENT_VERSION,
-                "span_kind": _resolve_span_kind(f"skill:{skill_name}"),
+                "span_kind": _resolve_span_kind(span_name),
                 "session_id": turn.session_id,
                 "platform": turn.platform,
                 **_gen_ai_common_attrs(turn.session_id),
                 **skill_attrs,
                 "skill_content_length": len(content) if isinstance(content, str) else None,
-                "skill_related_skills": (
+                "skill_related_skills": self._privacy.derived(
                     ",".join(str(item).strip() for item in related_skills if str(item).strip())
-                    if isinstance(related_skills, list)
-                    else None
+                    if isinstance(related_skills, list) else None, RESULTS, "skill_related_skills",
                 ),
-                "skill_tags": (
+                "skill_tags": self._privacy.derived(
                     ",".join(str(item).strip() for item in tags if str(item).strip())
-                    if isinstance(tags, list)
-                    else None
+                    if isinstance(tags, list) else None, RESULTS, "skill_tags",
                 ),
             },
         )
-        turn.active_skills[skill_name] = ActiveSpanState(
-            key=skill_name,
+        turn.active_skills[skill_key] = ActiveSpanState(
+            key=skill_key,
             span=span,
             started_at_ns=loaded_at_ns,
             started_monotonic_ns=_mono_ns(),
@@ -1791,7 +1880,7 @@ class TraceManager:
             )
             self._metrics.record_skill_operation(
                 session_id=turn.session_id,
-                skill_name=str(active.attrs.get("skill_name") or active.key),
+                skill_name=active.attrs.get("skill_name"),
                 duration_ms=max(0.0, (_mono_ns() - active.started_monotonic_ns) / 1_000_000.0),
                 status=_normalize_skill_metric_outcome(reason),
             )
@@ -1822,6 +1911,14 @@ class TraceManager:
             parent_span=parent_span,
             start_time_ns=start_ns,
         )
+        output_preview = None
+        if self._privacy.allows(RESULTS) and not self._privacy.has_indexed_child(DELEGATE_SUMMARY):
+            result_rule = self._privacy.whole_field(TOOL_RESULT, DELEGATE_SUMMARY, f"{DELEGATE_SUMMARY}.0")
+            if result_rule is UNCHANGED:
+                output_preview = self._message_preview(
+                    child_summary, ASSISTANT, OUTPUT_MESSAGES, "output_preview", 240,
+                    f"{DELEGATE_SUMMARY}.0.summary",
+                )
         self._runtime.set_span_attributes(
             span,
             {
@@ -1833,7 +1930,7 @@ class TraceManager:
                 "subagent_role": display_role,
                 "subagent_runtime_role": runtime_role if runtime_role != display_role else None,
                 "status": child_status,
-                "output_preview": _clip(child_summary),
+                "output_preview": output_preview,
                 "output_length": len(child_summary or ""),
             },
         )
@@ -1856,7 +1953,7 @@ class TraceManager:
                 "subagent_role": display_role,
                 "subagent_runtime_role": runtime_role if runtime_role != display_role else None,
                 "status": child_status,
-                "output_preview": _clip(child_summary),
+                "output_preview": output_preview,
             },
         )
 
@@ -1876,7 +1973,9 @@ class TraceManager:
         duration_ms = max(0.0, (_mono_ns() - turn.started_monotonic_ns) / 1_000_000.0)
         final_platform = platform or turn.platform
         output_length = len(assistant_response or "")
-        output_preview = _clip(assistant_response)
+        output_preview = self._message_preview(
+            assistant_response, ASSISTANT, OUTPUT_MESSAGES, "output_preview", 240,
+        )
         final_status = "failed" if status == "finalized" and turn.api_error_terminal else status
         aggregate_total_tokens = turn.aggregate_input_tokens + turn.aggregate_output_tokens
         aggregate_usage = {

@@ -12,6 +12,15 @@ from pathlib import Path
 from typing import Any
 
 
+def _hermes_home() -> Path:
+    try:
+        from hermes_constants import get_hermes_home
+
+        return get_hermes_home()
+    except ImportError:
+        return Path(os.environ.get("HERMES_HOME") or "~/.hermes").expanduser()
+
+
 @dataclass(slots=True)
 class ActiveSpanState:
     key: str
@@ -19,6 +28,7 @@ class ActiveSpanState:
     started_at_ns: int
     started_monotonic_ns: int
     attrs: dict[str, Any] = field(default_factory=dict)
+    arguments_fingerprint: str | None = None
 
 
 @dataclass(slots=True)
@@ -34,7 +44,8 @@ class TurnState:
     session_id: str
     platform: str
     model: str
-    user_message: str
+    user_message_length: int
+    user_message_preview: str | None
     conversation_length: int
     is_first_turn: bool
     root_span: Any
@@ -133,7 +144,7 @@ class TurnStore:
 
 class SessionLineageResolver:
     def __init__(self, db_path: str | None = None) -> None:
-        self._db_path = Path(db_path or os.path.expanduser("~/.hermes/state.db"))
+        self._db_path = Path(db_path) if db_path is not None else _hermes_home() / "state.db"
         self._lock = threading.RLock()
         self._cache: dict[str, str] = {}
 
@@ -162,7 +173,7 @@ class SessionLineageResolver:
             return None
         connection = None
         try:
-            connection = sqlite3.connect(str(self._db_path))
+            connection = sqlite3.connect(self._db_path.absolute().as_uri() + "?mode=ro", uri=True)
             row = connection.execute(
                 "SELECT parent_session_id FROM sessions WHERE id = ?",
                 (session_id,),
@@ -200,34 +211,23 @@ class SessionPromptDiagnostics:
     session_id: str
     system_prompt_chars: int
     system_prompt_bytes: int
-    system_prompt_hash: str
+    system_prompt_hash: str | None
 
 
 class SessionMetadataResolver:
     def __init__(self, sessions_dir: str | None = None) -> None:
-        self._sessions_dir = Path(sessions_dir or os.path.expanduser("~/.hermes/sessions"))
+        self._sessions_dir = Path(sessions_dir) if sessions_dir is not None else _hermes_home() / "sessions"
         self._sessions_file = self._sessions_dir / "sessions.json"
         self._lock = threading.RLock()
-        self._cache: dict[str, SessionMetadata | None] = {}
         self._index_mtime_ns: int | None = None
-        self._entries_by_session_id: dict[str, dict[str, Any]] = {}
+        self._entries_by_session_id: dict[str, SessionMetadata] = {}
 
     def get_metadata(self, session_id: str | None) -> SessionMetadata | None:
         if not session_id:
             return None
         self._refresh_index_if_needed()
         with self._lock:
-            if session_id in self._cache:
-                return self._cache[session_id]
-            entry = self._entries_by_session_id.get(session_id)
-        if not entry:
-            with self._lock:
-                self._cache[session_id] = None
-            return None
-        metadata = self._build_metadata(session_id, entry)
-        with self._lock:
-            self._cache[session_id] = metadata
-        return metadata
+            return self._entries_by_session_id.get(session_id)
 
     def _refresh_index_if_needed(self) -> None:
         try:
@@ -240,7 +240,7 @@ class SessionMetadataResolver:
         payload = self._load_sessions_payload()
         if payload is None:
             return
-        entries_by_session_id: dict[str, dict[str, Any]] = {}
+        entries_by_session_id: dict[str, SessionMetadata] = {}
         if isinstance(payload, dict):
             iterable = payload.values()
         else:
@@ -251,10 +251,9 @@ class SessionMetadataResolver:
             session_id = str(item.get("session_id") or "").strip()
             if not session_id:
                 continue
-            entries_by_session_id[session_id] = item
+            entries_by_session_id[session_id] = self._build_metadata(session_id, item)
         with self._lock:
             self._entries_by_session_id = entries_by_session_id
-            self._cache.clear()
             self._index_mtime_ns = stat.st_mtime_ns
 
     def _load_sessions_payload(self) -> Any:
@@ -319,8 +318,9 @@ class SessionMetadataResolver:
 
 
 class SessionPromptResolver:
-    def __init__(self, db_path: str | None = None) -> None:
-        self._db_path = Path(db_path or os.path.expanduser("~/.hermes/state.db"))
+    def __init__(self, db_path: str | None = None, *, include_hash: bool = True) -> None:
+        self._db_path = Path(db_path) if db_path is not None else _hermes_home() / "state.db"
+        self._include_hash = include_hash
         self._lock = threading.RLock()
         self._cache: dict[str, SessionPromptDiagnostics | None] = {}
 
@@ -341,7 +341,16 @@ class SessionPromptResolver:
             return None
         connection = None
         try:
-            connection = sqlite3.connect(str(self._db_path))
+            connection = sqlite3.connect(self._db_path.absolute().as_uri() + "?mode=ro", uri=True)
+            if not self._include_hash:
+                lengths = connection.execute(
+                    "SELECT length(system_prompt), length(CAST(system_prompt AS BLOB)) "
+                    "FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                if lengths and lengths[1]:
+                    return SessionPromptDiagnostics(session_id, lengths[0], lengths[1], None)
+                return None
             row = connection.execute(
                 "SELECT system_prompt FROM sessions WHERE id = ?",
                 (session_id,),

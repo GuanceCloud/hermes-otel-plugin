@@ -124,13 +124,10 @@ class OTelRuntime:
                 else "disabled",
             )
             return True
-        except Exception as exc:
-            self._error = str(exc)
+        except Exception:
+            self._error = "OTEL runtime initialization failed"
             self._active = False
-            self._logger.warning(
-                "[hermes-otel-plugin] failed to initialize OTEL runtime: %s",
-                exc,
-            )
+            self._logger.warning("[hermes-otel-plugin] %s", self._error)
             return False
 
     def get_tracer(self) -> Any:
@@ -221,8 +218,8 @@ class OTelRuntime:
                 body=body,
                 attributes={k: v for k, v in (attributes or {}).items() if v is not None},
             )
-        except Exception as exc:
-            self._logger.debug("[hermes-otel-plugin] emit_log failed: %s", exc)
+        except Exception:
+            self._logger.debug("[hermes-otel-plugin] emit_log failed")
 
     def force_flush(self) -> None:
         if self._tracer_provider is not None:
