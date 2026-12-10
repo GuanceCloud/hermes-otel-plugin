@@ -11,7 +11,7 @@
 Run unit tests:
 
 ```bash
-python -m pip install PyYAML
+python -m pip install .
 python -m unittest discover -s tests -v
 ```
 

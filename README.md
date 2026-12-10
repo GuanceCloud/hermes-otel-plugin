@@ -199,6 +199,9 @@ hermes_otel_plugin:
 
 `agent_runtime=hermes` is attached at span / metric / log attribute level by the plugin itself. More generally, keys that overlap with plugin-emitted telemetry attributes such as `session_id`, `platform`, `tool_name`, or `request_model` should not be placed in `resource_attributes`. The plugin now ignores those conflicting keys and only keeps resource-scoped tags there.
 
+See [telemetry privacy settings](docs/en/telemetry-privacy.md) for capture modes,
+category switches, and filtering of tool data and model messages.
+
 ## Commands
 
 The plugin registers three session slash commands:

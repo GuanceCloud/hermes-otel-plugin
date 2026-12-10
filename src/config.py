@@ -1,7 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, fields
+from pathlib import Path
 from typing import Any, Mapping
+
+from .privacy import PrivacyPolicy, resolve_privacy
 
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:9529/otel"
@@ -111,9 +115,15 @@ class HermesOtelPluginConfig:
     resource_attributes: dict[str, str | int | float | bool] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
     log_events: tuple[str, ...] = DEFAULT_LOG_EVENTS
+    privacy_policy: PrivacyPolicy = field(default_factory=PrivacyPolicy, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = {
+            item.name: deepcopy(getattr(self, item.name))
+            for item in fields(self) if item.name != "privacy_policy"
+        }
+        result["captureContent"] = self.privacy_policy.mode
+        return result
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any]:
@@ -211,7 +221,8 @@ def _normalize_log_events(value: Any) -> tuple[str, ...]:
 
 def resolve_plugin_config(raw_config: Any) -> HermesOtelPluginConfig:
     root = _as_mapping(raw_config)
-    section = _as_mapping(root.get("hermes_otel_plugin", root))
+    raw_section = root.get("hermes_otel_plugin", root)
+    section = _as_mapping(raw_section)
     return HermesOtelPluginConfig(
         enabled=_normalize_bool(section.get("enabled"), True),
         endpoint=_normalize_endpoint(section.get("endpoint")),
@@ -239,17 +250,51 @@ def resolve_plugin_config(raw_config: Any) -> HermesOtelPluginConfig:
         resource_attributes=_normalize_resource_attributes(section.get("resource_attributes")),
         headers=_normalize_headers(section.get("headers")),
         log_events=_normalize_log_events(section.get("log_events")),
+        privacy_policy=resolve_privacy(
+            section.get("privacy", {}) if isinstance(raw_section, Mapping) else None,
+            section.get("captureContent", "full"),
+        ),
     )
+
+
+def _read_host_yaml(path: str | Path) -> Any:
+    import yaml
+
+    try:
+        with Path(path).open(encoding="utf-8") as stream:
+            return yaml.safe_load(stream)
+    except FileNotFoundError:
+        return {}
 
 
 def load_plugin_config() -> HermesOtelPluginConfig:
     try:
-        from hermes_cli.config import load_config
-
-        raw = load_config()
+        from hermes_cli import config as host_config
+    except ModuleNotFoundError as exc:
+        if exc.name in {"hermes_cli", "hermes_cli.config"}:
+            return HermesOtelPluginConfig()
+        return HermesOtelPluginConfig(privacy_policy=PrivacyPolicy(mode="none"))
     except Exception:
-        raw = {}
-    return resolve_plugin_config(raw)
+        return HermesOtelPluginConfig(privacy_policy=PrivacyPolicy(mode="none"))
+
+    raw = {}
+    try:
+        if hasattr(host_config, "get_config_path"):
+            # Hermes' loader can silently fall back to defaults on invalid YAML.
+            raw = _read_host_yaml(host_config.get_config_path())
+            if raw is not None and not isinstance(raw, Mapping):
+                raise ValueError
+            from_file = resolve_plugin_config(raw)
+        else:
+            from_file = None
+        config = resolve_plugin_config(host_config.load_config())
+        if from_file is not None:
+            config.privacy_policy = from_file.privacy_policy
+        return config
+    except Exception:
+        config = resolve_plugin_config(raw)
+        config.privacy_policy = PrivacyPolicy(mode="none")
+        return config
 
 
 def resolve_otlp_url(endpoint: str, signal_path: str) -> str:

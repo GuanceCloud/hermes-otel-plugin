@@ -218,13 +218,13 @@ class MetricManager:
         )
         self._client_operation_duration.record(max(0.0, duration_ms) / 1000.0, attrs)
 
-    def record_skill_activation(self, session_id: str, skill_name: str) -> None:
+    def record_skill_activation(self, session_id: str, skill_name: str | None) -> None:
         return
 
     def record_skill_operation(
         self,
         session_id: str,
-        skill_name: str,
+        skill_name: str | None,
         duration_ms: float,
         status: str,
     ) -> None:
