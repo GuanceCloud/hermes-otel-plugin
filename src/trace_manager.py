@@ -140,7 +140,7 @@ def _tool_call_preview(tool_names: list[str]) -> str | None:
         normalized.append(value)
     if not normalized:
         return None
-    return _clip(f"toolCall:{','.join(normalized)}", limit=1200)
+    return f"toolCall:{','.join(normalized)}"
 
 
 def _request_body_from_payload(request: Any) -> dict[str, Any]:
@@ -157,12 +157,12 @@ def _first_present_mapping(*values: Any) -> dict[str, Any]:
     return {}
 
 
-def _coerce_message_list(*values: Any) -> list[Any]:
+def _coerce_message_list(*values: Any, role: str = "user") -> list[Any]:
     for value in values:
         if isinstance(value, list):
             return value
         if isinstance(value, str) and value.strip():
-            return [{"role": "user", "content": value}]
+            return [{"role": role, "content": value}]
     return []
 
 
@@ -226,6 +226,7 @@ def _normalise_part(item: Any, policy: PrivacyPolicy, category: str, path: str) 
         return None
 
     if part_type in PROVIDER_TOOL_PARTS:
+        category = PROVIDER_TOOL_PARTS[part_type][0]
         part = _provider_tool_part(item, part_type, policy, path)
     elif not policy.allows(category):
         return None
@@ -243,20 +244,35 @@ def _normalise_part(item: Any, policy: PrivacyPolicy, category: str, path: str) 
         if isinstance(item, dict) and part_type in {"text", "input_text", "output_text"}:
             item = item.get("text") or item.get("content")
             part_type = ""
-        filtered = policy.apply(item, effective_category, f"{path}.content")
+        # A previous assistant reply may reappear at any input message index.
+        aliases = []
+        if category == ASSISTANT and path.startswith(INPUT_MESSAGES + "."):
+            aliases.append(f"{OUTPUT_MESSAGES}.0.parts.{path.rsplit('.', 1)[1]}.content")
+        filtered = policy.apply(item, effective_category, f"{path}.content", *aliases)
         content = _clip(filtered, policy.limit(12000))
         if content is None:
             return None
         safe_type = policy.apply(part_type, effective_category, f"{path}.type") if part_type else None
         part = {"type": safe_type or ("content" if isinstance(item, dict) else "text"), "content": content}
 
-    return _whole_content(policy, part, path)
+    return _whole_content(policy, part, path, ATTACHMENTS if attachment else category)
 
 
-def _whole_content(policy: PrivacyPolicy, value: Any, path: str) -> Any:
+def _whole_content(policy: PrivacyPolicy, value: Any, path: str, category: str = "") -> Any:
     if not value:
         return None
-    whole = policy.whole_field(path)
+    # A message can mix reply text, attachments and tool calls. Apply
+    # scoped container rules only to parts from the selected source.
+    paths = [path]
+    if category and ".parts." in path:
+        if category == ASSISTANT and path.startswith(INPUT_MESSAGES + "."):
+            paths.append(f"{OUTPUT_MESSAGES}.0.parts.{path.rsplit('.', 1)[1]}")
+        for depth in (3, 2, 1):
+            parents = [item.rsplit(".", depth)[0] for item in paths]
+            selected = policy.whole_field(*parents, category=category)
+            if selected is not UNCHANGED:
+                return None if selected is OMIT else selected
+    whole = policy.whole_field(*paths, category=category)
     if whole is OMIT:
         return None
     return value if whole is UNCHANGED else whole
@@ -289,7 +305,7 @@ def _messages_attr(
                     id=_clip(message.get("tool_call_id"), limit=256),
                     name=_clip(message.get("name"), limit=256),
                     result=result,
-                ), f"{path}.parts.0")
+                ), f"{path}.parts.0", RESULTS)
                 if part is not None:
                     parts.append(part)
             next_part_index = 1
@@ -316,7 +332,7 @@ def _messages_attr(
                     id=_clip(tool_call.get("id"), limit=256),
                     name=_clip(name, limit=256),
                     arguments=args,
-                ), part_path)
+                ), part_path, ARGUMENTS)
                 if part is not None:
                     parts.append(part)
         processed_parts = _whole_content(policy, parts, f"{path}.parts")
@@ -341,7 +357,7 @@ def _gen_ai_system_instructions_attr(body: dict[str, Any], policy: PrivacyPolicy
         part = _normalise_part(item, policy, SYSTEM, f"{SYSTEM_INSTRUCTIONS}.{index}")
         if part is not None:
             parts.append(part)
-    return _json_attr(_whole_content(policy, parts, SYSTEM_INSTRUCTIONS), policy.limit(65536))
+    return _json_attr(_whole_content(policy, parts, SYSTEM_INSTRUCTIONS, SYSTEM), policy.limit(65536))
 
 
 def _gen_ai_tool_definitions_attr(body: dict[str, Any], policy: PrivacyPolicy) -> str | None:
@@ -1015,10 +1031,10 @@ class TraceManager:
             return None
         # The turn hook has no provider-message index. An indexed selector
         # on another message or part makes this flattened copy ambiguous.
-        if self._privacy.has_other_message_positions(root):
+        if self._privacy.has_other_message_positions(root, category):
             return None
         for suffix in ("", ".0", ".0.parts", ".0.parts.0"):
-            whole = self._privacy.whole_field(root + suffix)
+            whole = self._privacy.whole_field(root + suffix, category=category)
             if whole is OMIT:
                 return None
             if whole is not UNCHANGED:
@@ -1405,6 +1421,7 @@ class TraceManager:
             response_messages,
             [assistant_payload] if assistant_payload else None,
             [{"role": "assistant", "content": assistant_response}] if assistant_response is not None else None,
+            role="assistant",
         )
         attrs = {
             "finish_reason": finish_reason,
@@ -1913,7 +1930,9 @@ class TraceManager:
         )
         output_preview = None
         if self._privacy.allows(RESULTS) and not self._privacy.has_indexed_child(DELEGATE_SUMMARY):
-            result_rule = self._privacy.whole_field(TOOL_RESULT, DELEGATE_SUMMARY, f"{DELEGATE_SUMMARY}.0")
+            result_rule = self._privacy.whole_field(
+                TOOL_RESULT, DELEGATE_SUMMARY, f"{DELEGATE_SUMMARY}.0", category=RESULTS,
+            )
             if result_rule is UNCHANGED:
                 output_preview = self._message_preview(
                     child_summary, ASSISTANT, OUTPUT_MESSAGES, "output_preview", 240,

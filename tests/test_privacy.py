@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from threading import Thread
@@ -19,8 +20,113 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportM
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 from src.config import load_plugin_config
+from src.trace_manager import _coerce_message_list, _messages_attr
 from src.plugin import HermesOtelPlugin
-from src.privacy import TOOL_ARGUMENTS, USER, resolve_privacy
+from src.privacy import CATEGORIES, TOOL_ARGUMENTS, USER, resolve_privacy
+
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = (ROOT / "docs/en/telemetry-privacy.md").read_text().split("```yaml\n")[1].split("```")[0]
+NUMBER = "123456789012"
+
+
+class CategoryTests(unittest.TestCase):
+    def test_documented_policy_and_offline_checker(self):
+        section = yaml.safe_load(EXAMPLE)["hermes_otel_plugin"]
+        for mode in ("full", "preview"):
+            policy = resolve_privacy(section["privacy"], mode)
+            for category in CATEGORIES:
+                expected = "[BANK_CARD]" if category == USER else NUMBER
+                self.assertEqual(policy.apply(f"number {NUMBER} {NUMBER}3456", category, "text"),
+                                 f"number {expected} {NUMBER}3456")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "PRIVATE.yaml"
+            fake = Path(tmp) / "hermes"
+            fake.write_text("#!/bin/sh\ntouch launched\n")
+            fake.chmod(0o755)
+
+            def check(content):
+                path.write_text(content)
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(ROOT / "src/privacy.py"), str(path)],
+                    env={"HOME": tmp, "PATH": tmp + os.pathsep + os.defpath}, cwd=tmp,
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(set(path.parent.iterdir()), {path, fake})
+                self.assertNotIn("PRIVATE", proc.stderr + proc.stdout)
+                return proc
+
+            self.assertEqual(check(EXAMPLE).returncode, 0)
+            for bad, location in [
+                (EXAMPLE.replace("userInput", "UserInput"), ".category"),
+                (EXAMPLE.replace("userInput", "[PRIVATE]"), ".category"),
+                (EXAMPLE.replace("userInput", "null"), ".category"),
+                (EXAMPLE.replace("userInput", "''"), ".category"),
+                (EXAMPLE.replace("hermes:", "PRIVATE:").replace(r"\b[0-9]{12}\b", "[PRIVATE"), ".pattern"),
+                (EXAMPLE.replace("replace\n", "PRIVATE\n"), ".action"),
+                (EXAMPLE.replace("preview", "PRIVATE"), "captureContent"),
+                ("hermes_otel_plugin: {headers: {X-Token: PRIVATE}}", "privacy"),
+                ("PRIVATE: [", "line"),
+                (EXAMPLE + "hermes_otel_plugin: PRIVATE", "duplicate key"),
+            ]:
+                result = check(bad)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(location, result.stderr)
+                if location.startswith("."):
+                    self.assertIn("privacy.agents[0].rules[0]", result.stderr)
+
+    def test_scoped_inheritance_selectors_and_whole_value(self):
+        settings = {"defaults": {"rules": [
+            {"id": "rule", "category": USER, "pattern": NUMBER, "action": "mask", "enabled": False},
+        ]}, "agents": {"hermes": {"rules": [
+            {"id": "rule", "fieldPath": "fields.*.text", "action": "replace", "replacement": r"$1\1"},
+            {"id": "omit", "category": "assistantOutput", "action": "drop"},
+        ]}}}
+        old = resolve_privacy(settings, "preview")
+        self.assertEqual(old.apply(NUMBER, USER, "fields.0.text"), NUMBER)
+        self.assertIsNone(old.apply(NUMBER, "assistantOutput", "fields.0.text"))
+        override = settings["agents"]["hermes"]["rules"][0]
+        override["enabled"] = True
+        current = resolve_privacy(settings, "preview")
+        self.assertEqual(current.apply(NUMBER, USER, "fields.0.text"), r"$1\1")
+        self.assertEqual(current.apply(NUMBER, USER, "fields.0.name"), NUMBER)
+        self.assertEqual(current.apply("other", USER, "fields.0.text"), "other")
+        self.assertEqual(current.apply(NUMBER, "toolResults", "fields.0.text"), NUMBER)
+        override["category"] = "toolResults"
+        changed = resolve_privacy(settings, "preview")
+        self.assertEqual(changed.apply(NUMBER, USER, "fields.0.text"), NUMBER)
+        self.assertEqual(changed.apply(NUMBER, "toolResults", "fields.0.text"), r"$1\1")
+
+    def test_history_scoped_containers_and_output_string(self):
+        policy = resolve_privacy({"defaults": {"rules": [
+            {"id": "reply", "category": "assistantOutput", "fieldPath": "gen_ai.output.messages", "action": "drop"},
+        ]}}, "full")
+        output = _coerce_message_list("private", role="assistant")
+        self.assertIsNone(_messages_attr(output, policy, output=True))
+        output[0]["tool_calls"] = [{"function": {"name": "terminal", "arguments": "argument"}}]
+        history = _messages_attr([{"role": "user", "content": "prompt"}, *output], policy)
+        self.assertNotIn("private", history)
+        self.assertIn("prompt", history)
+        self.assertIn("argument", history)
+
+    def test_mixed_serialized_history_and_attachments(self):
+        policy = resolve_privacy({"defaults": {"rules": [
+            {"id": cat, "category": cat, "pattern": NUMBER, "action": "replace", "replacement": cat}
+            for cat in CATEGORIES
+        ]}}, "full")
+        payload = [
+            {"role": "user", "content": NUMBER},
+            {"role": "assistant", "content": NUMBER, "tool_calls": [{"function": {"arguments": NUMBER}}]},
+            {"role": "developer", "content": NUMBER},
+            {"type": "tool_result", "content": [{"type": "text", "text": NUMBER},
+                                                 {"type": "image", "data": NUMBER}]},
+        ]
+        data = json.loads(policy.apply(json.dumps(payload), USER, "input_preview"))
+        self.assertEqual([item["content"] for item in data[:3]], [USER, "assistantOutput", "systemInstructions"])
+        self.assertEqual(data[1]["tool_calls"][0]["function"]["arguments"], "toolArguments")
+        self.assertEqual(data[3]["content"][0]["text"], "toolResults")
+        self.assertEqual(data[3]["content"][1]["data"], "attachments")
+        self.assertEqual(policy.derived(NUMBER, USER, "input_preview"), NUMBER)
 
 
 class PolicyTests(unittest.TestCase):
@@ -131,7 +237,7 @@ class PolicyTests(unittest.TestCase):
 
 
 class WirePrivacyTests(unittest.TestCase):
-    def run_turn(self, section, *, retry=False):
+    def run_turn(self, section, *, retry=False, padding=4200):
         requests = {}
         content_types = set()
         response_code = 503 if retry else 200
@@ -159,7 +265,7 @@ class WirePrivacyTests(unittest.TestCase):
                 server_thread = Thread(target=server.serve_forever, daemon=True)
                 server_thread.start()
                 try:
-                    plugin = self.exercise_turn(home, server.server_port, section)
+                    plugin = self.exercise_turn(home, server.server_port, section, padding)
                 finally:
                     server.shutdown()
                     server_thread.join()
@@ -167,7 +273,7 @@ class WirePrivacyTests(unittest.TestCase):
         self.assertEqual(content_types, {"application/x-protobuf"})
         return requests
 
-    def exercise_turn(self, home, port, section):
+    def exercise_turn(self, home, port, section, padding):
         config_file = home / "config.yaml"
         raw = {"hermes_otel_plugin": {
             "endpoint": f"http://127.0.0.1:{port}", "logs_enabled": True,
@@ -195,20 +301,28 @@ class WirePrivacyTests(unittest.TestCase):
         db_connection.close()
         saved = {path: path.read_bytes() for path in (config_file, index, db)}
 
-        # Restore the host stubs before OpenTelemetry lazily imports its transport.
-        with patch.dict(sys.modules, {"hermes_cli": host, "hermes_cli.config": config_module}):
+        # Restore only the host stub. Rolling back all sys.modules entries
+        # unloads native RE2 bindings between simulated plugin restarts.
+        previous_host = sys.modules.get("hermes_cli")
+        sys.modules["hermes_cli"] = host
+        try:
             plugin = HermesOtelPlugin()
             plugin.current_config()
+        finally:
+            if previous_host is None:
+                del sys.modules["hermes_cli"]
+            else:
+                sys.modules["hermes_cli"] = previous_host
 
         try:
-            user_message = "USER_MARKER " + "X" * 4200 + " TAIL"
+            user_message = "USER_MARKER number 123456789012 1234567890123456 " + "X" * padding + " TAIL"
             plugin.on_pre_llm_call(
                 session_id=session, user_message=user_message, conversation_history=[],
                 is_first_turn=True, model="fixture-model", platform="cli",
             )
             request = {"session_id": session, "platform": "cli", "provider": "fixture", "model": "fixture-model"}
-            args = {"cmd": "COMMAND_MARKER", "safe": "safe-value"}
-            result = {"embedded": '{"tags":[{"note":"RESULT_MARKER","safe":"inside"}]}', "safe": "public-result",
+            args = {"cmd": "COMMAND_MARKER command 123456789012", "safe": "safe-value"}
+            result = {"embedded": '{"tags":[{"note":"RESULT_MARKER","safe":"inside"}]}', "safe": "public-result result 123456789012",
                       "content": [{"type": "input_file", "file_id": "TOOL_ATTACHMENT_MARKER"}]}
             delegate_result = {"results": [{"status": "completed", "summary": "SUBAGENT_MARKER"}],
                                "total_duration_seconds": 0.1}
@@ -216,7 +330,7 @@ class WirePrivacyTests(unittest.TestCase):
                 {"role": "user", "content": [{"type": "text", "text": user_message},
                                              {"type": "image_url", "image_url": {"url": "IMAGE_MARKER"}}]},
                 {"role": "developer", "content": "DEVELOPER_MARKER"},
-                {"role": "assistant", "content": "ASSISTANT_MARKER",
+                {"role": "assistant", "content": "ASSISTANT_MARKER reply 123456789012",
                  "tool_calls": [{"id": "terminal-call", "function": {"name": "terminal", "arguments": json.dumps(args)}}]},
                 {"role": "tool", "tool_call_id": "terminal-call", "content": json.dumps(result)},
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "terminal-call",
@@ -269,7 +383,7 @@ class WirePrivacyTests(unittest.TestCase):
             if not plugin._config.privacy_policy.allows("toolResults"):
                 self.assertNotIn("SKILL_CONTENT_MARKER", repr(state))
                 self.assertNotIn("RESULT_MARKER", repr(state))
-            plugin.on_post_llm_call(session_id=session, assistant_response="ASSISTANT_MARKER", completed=False)
+            plugin.on_post_llm_call(session_id=session, assistant_response="ASSISTANT_MARKER reply 123456789012", completed=False)
             self.assertEqual(args, previous_args)
             self.assertEqual(request_body, previous_request)
             plugin._runtime.force_flush()
@@ -299,6 +413,44 @@ class WirePrivacyTests(unittest.TestCase):
         self.assertIn(b"privacy-test", requests["/v1/traces"][-1])
         self.assertIn(b"fixture-model", requests["/v1/metrics"][0])
         return b"".join(payload for batches in requests.values() for payload in batches)
+
+    def test_documented_rule_on_wire_and_after_policy_change(self):
+        section = yaml.safe_load(EXAMPLE)["hermes_otel_plugin"]
+        for mode in ("preview", "full"):
+            requests = self.run_turn({**section, "captureContent": mode}, retry=mode == "full", padding=0)
+            wire = self.assert_signals(requests)
+            self.assertNotIn(b"number 123456789012 ", wire)
+            for path in ("/v1/traces", "/v1/logs"):
+                batches = requests[path]
+                self.assertEqual(len(batches), 2 if mode == "full" else 1)
+                self.assertEqual(batches[0], batches[-1])
+                for marker in ("number [BANK_CARD] 1234567890123456", "reply " + NUMBER,
+                               "command " + NUMBER, "result " + NUMBER):
+                    self.assertIn(marker.encode(), batches[0])
+            self.assertNotIn(NUMBER.encode(), requests["/v1/metrics"][0])
+        section["privacy"]["agents"]["hermes"]["rules"][0]["category"] = "assistantOutput"
+        changed = self.assert_signals(self.run_turn(section, padding=0))
+        self.assertIn(b"number 123456789012 ", changed)
+        self.assertIn(b"reply [BANK_CARD]", changed)
+        self.assertNotIn(b"reply 123456789012", changed)
+
+    def test_scoped_sources_on_wire(self):
+        rules = [
+            {"id": "reply", "category": "assistantOutput", "fieldPath": "gen_ai.output.messages.*.parts.*.content",
+             "pattern": "ASSISTANT_MARKER reply 123456789012", "action": "mask"},
+            {"id": "attachment", "category": "attachments", "action": "drop"},
+            {"id": "system", "category": "systemInstructions", "action": "drop"},
+            {"id": "result", "category": "toolResults", "pattern": "RESULT_MARKER|ERROR_MARKER", "action": "mask"},
+            {"id": "cmd", "category": "toolArguments", "fieldPath": TOOL_ARGUMENTS + ".cmd",
+             "pattern": "COMMAND_MARKER", "action": "mask"},
+            {"id": "wrong", "category": "userInput", "fieldPath": "tool_command", "action": "drop"},
+        ]
+        wire = self.assert_signals(self.run_turn({"privacy": {"defaults": {"rules": rules}}}))
+        for marker in ("ASSISTANT", "TOOL_ATTACHMENT", "IMAGE", "SYSTEM", "DEVELOPER", "STOP", "COMMAND",
+                       "RESULT", "ERROR"):
+            self.assertNotIn(f"{marker}_MARKER".encode(), wire)
+        self.assertIn(b"tool_command", wire)
+        self.assertIn(b"USER_MARKER", wire)
 
     def test_default_exports_existing_content(self):
         wire = self.assert_signals(self.run_turn({}))
@@ -361,10 +513,14 @@ class WirePrivacyTests(unittest.TestCase):
         self.assertNotIn(b"SKILL_CONTENT_MARKER", wire)
 
     def test_none_and_malformed_policy_keep_metadata_and_metrics(self):
-        for section in ({"captureContent": "none"}, {"privacy": {"defaults": {"categories": {"toolResults": "no"}}}}):
+        for section in ({"captureContent": "none"},
+                        {"privacy": {"agents": {"other": {"rules": [
+                            {"id": "bad", "category": "UserInput", "action": "mask"},
+                        ]}}}}, {"privacy": {"defaults": {"categories": {"toolResults": "no"}}}}):
             with self.subTest(section=section):
                 wire = self.assert_signals(self.run_turn(section))
                 self.assertNotIn(b"_MARKER", wire)
+                self.assertNotIn(NUMBER.encode(), wire)
                 self.assertIn(b"http_status_code", wire)
 
     def test_bad_yaml_closes_capture_even_when_hermes_returns_defaults(self):
