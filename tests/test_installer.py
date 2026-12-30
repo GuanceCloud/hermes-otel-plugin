@@ -117,7 +117,7 @@ shutil.copytree(os.environ["YAML_SOURCE"], pathlib.Path(__file__).parent.parent 
                 "categories": {"toolResults": False},
                 "rules": [{"id": "phone-number", "enabled": True}],
             },
-            "agents": {"hermes": {"rules": [{"id": "phone-number", "action": "drop"}]}},
+            "agents": {"hermes": {"rules": [{"id": "phone-number", "category": "userInput", "action": "drop"}]}},
         }
         self.config.write_text(yaml.safe_dump(config))
         for endpoint in ("http://first.invalid", "http://upgrade.invalid"):

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Mapping
 
-from .privacy import PrivacyPolicy, resolve_privacy
+from .privacy import PrivacyPolicy, read_profile, resolve_privacy
 
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:9529/otel"
@@ -258,11 +258,8 @@ def resolve_plugin_config(raw_config: Any) -> HermesOtelPluginConfig:
 
 
 def _read_host_yaml(path: str | Path) -> Any:
-    import yaml
-
     try:
-        with Path(path).open(encoding="utf-8") as stream:
-            return yaml.safe_load(stream)
+        return read_profile(str(path))
     except FileNotFoundError:
         return {}
 
