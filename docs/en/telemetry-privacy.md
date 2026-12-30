@@ -2,8 +2,8 @@
 
 Merge this example into `hermes_otel_plugin` in the active Hermes profile's
 `config.yaml`. Keep your endpoint, headers and other settings. Restart Hermes
-after changes. **Rule-level `category` and the checker require this unreleased
-build.** Released v0.1.12 supports category switches and unscoped rules but
+after changes. **Rule-level `category` and the checker require v0.1.13 or
+later.** Released v0.1.12 supports category switches and unscoped rules but
 disables content for policies containing the new selector.
 
 ## Replace only the matching digits

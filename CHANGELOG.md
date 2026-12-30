@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.13
+
+- Scope redaction rules by content category and validate privacy settings offline.
+- See [release notes](docs/releases/v0.1.13.md).
+
 ## 0.1.12
 
 - Add opt-in telemetry privacy controls for content capture, category filtering, and field-path or RE2 redaction rules.
